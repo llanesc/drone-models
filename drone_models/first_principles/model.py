@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import casadi as cs
 from array_api_compat import array_namespace, device
-from scipy.spatial.transform import Rotation as R
 
 import drone_models.symbols as symbols
 from drone_models.core import supports
@@ -14,6 +13,77 @@ from drone_models.utils import rotation, to_xp
 
 if TYPE_CHECKING:
     from drone_models._typing import Array  # To be changed to array_api_typing later
+
+
+def _quat_to_matrix(quat: Array) -> Array:
+    """Convert quaternion to rotation matrix (Array API compatible).
+
+    Args:
+        quat: Quaternion in xyzw format with shape (..., 4).
+
+    Returns:
+        Rotation matrix with shape (..., 3, 3).
+    """
+    xp = array_namespace(quat)
+
+    # Normalize quaternion
+    norm = xp.linalg.vector_norm(quat, axis=-1, keepdims=True)
+    quat = quat / norm
+
+    x = quat[..., 0]
+    y = quat[..., 1]
+    z = quat[..., 2]
+    w = quat[..., 3]
+
+    # Precompute products
+    x2 = x * x
+    y2 = y * y
+    z2 = z * z
+    w2 = w * w
+
+    xy = x * y
+    xz = x * z
+    xw = x * w
+    yz = y * z
+    yw = y * w
+    zw = z * w
+
+    # Build rotation matrix (body to world)
+    r00 = x2 - y2 - z2 + w2
+    r01 = 2.0 * (xy - zw)
+    r02 = 2.0 * (xz + yw)
+
+    r10 = 2.0 * (xy + zw)
+    r11 = -x2 + y2 - z2 + w2
+    r12 = 2.0 * (yz - xw)
+
+    r20 = 2.0 * (xz - yw)
+    r21 = 2.0 * (yz + xw)
+    r22 = -x2 - y2 + z2 + w2
+
+    # Stack into matrix
+    row0 = xp.stack([r00, r01, r02], axis=-1)
+    row1 = xp.stack([r10, r11, r12], axis=-1)
+    row2 = xp.stack([r20, r21, r22], axis=-1)
+
+    return xp.stack([row0, row1, row2], axis=-2)
+
+
+def _rotate_vector(rot_mat: Array, vec: Array, inverse: bool = False) -> Array:
+    """Rotate a vector by a rotation matrix (Array API compatible).
+
+    Args:
+        rot_mat: Rotation matrix with shape (..., 3, 3).
+        vec: Vector with shape (..., 3).
+        inverse: If True, apply inverse rotation (transpose).
+
+    Returns:
+        Rotated vector with shape (..., 3).
+    """
+    xp = array_namespace(vec)
+    if inverse:
+        rot_mat = xp.matrix_transpose(rot_mat)
+    return xp.squeeze(xp.matmul(rot_mat, xp.expand_dims(vec, axis=-1)), axis=-1)
 
 
 @supports(rotor_dynamics=True)
@@ -84,8 +154,8 @@ def dynamics(
     J, J_inv, mixing_matrix, rotor_dyn_coef, drag_matrix = to_xp(
         J, J_inv, mixing_matrix, rotor_dyn_coef, drag_matrix, xp=xp, device=device(pos)
     )
-    rot = R.from_quat(quat)  # from body to world
-    rot_mat = rot.inv().as_matrix()  # from world to body
+    rot_mat = _quat_to_matrix(quat)  # from body to world
+    rot_mat_inv = xp.matrix_transpose(rot_mat)  # from world to body
     # Rotor dynamics
     if rotor_vel is None:
         rotor_vel, rotor_vel_dot = cmd, None
@@ -100,9 +170,9 @@ def dynamics(
     forces_motor_tot = xp.sum(forces_motor, axis=-1)
     zeros = xp.zeros_like(forces_motor_tot)
     forces_motor_vec = xp.stack((zeros, zeros, forces_motor_tot), axis=-1)
-    forces_motor_vec_world = rot.apply(forces_motor_vec)
+    forces_motor_vec_world = _rotate_vector(rot_mat, forces_motor_vec)
     force_gravity = gravity_vec * mass
-    force_drag = (rot_mat.mT @ (drag_matrix @ (rot_mat @ vel[..., None])))[..., 0]
+    force_drag = (rot_mat_inv.mT @ (drag_matrix @ (rot_mat_inv @ vel[..., None])))[..., 0]
 
     torques_motor = rpm2torque[0] + rpm2torque[1] * rotor_vel + rpm2torque[2] * rotor_vel**2
     torque_thrust = (mixing_matrix @ (forces_motor)[..., None])[..., 0] * xp.stack(
@@ -137,7 +207,7 @@ def dynamics(
 
     # Rotational equation of motion
     if dist_t is not None:
-        torque_vec = torque_vec + rot.apply(dist_t, inverse=True)
+        torque_vec = torque_vec + _rotate_vector(rot_mat, dist_t, inverse=True)
     quat_dot = rotation.ang_vel2quat_dot(quat, ang_vel)
     torque_vec = torque_vec - xp.linalg.cross(ang_vel, (J @ ang_vel[..., None])[..., 0])
     ang_vel_dot = (J_inv @ torque_vec[..., None])[..., 0]
